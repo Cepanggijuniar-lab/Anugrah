@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Download,
   FileSpreadsheet,
+  FileText,
   Image as ImageIcon,
   Plus,
   Search,
@@ -34,11 +35,13 @@ interface StockTableViewProps {
   category: InventoryCategory;
   items: VegetableItem[];
   supportsDesktopFsApi: boolean;
+  isWebView: boolean;
   onUpdateItem: (id: string, patch: Partial<VegetableItem>) => void;
   onAddItem: (item: Omit<VegetableItem, 'id' | 'updatedAt'>) => void;
   onDeleteItem: (id: string) => void;
   onRecordIncoming: (id: string, addedQty: number, note?: string) => void;
   onSaveCategoryInPlace: (category: InventoryCategory, format: 'xlsx' | 'xls') => Promise<string>;
+  onSaveCategoryWordInPlace: (category: InventoryCategory) => Promise<string>;
   onDownloadCategoryExcel: (category: InventoryCategory, format: 'xlsx' | 'xls') => void;
 }
 
@@ -46,11 +49,13 @@ export const StockTableView: React.FC<StockTableViewProps> = ({
   category,
   items,
   supportsDesktopFsApi,
+  isWebView,
   onUpdateItem,
   onAddItem,
   onDeleteItem,
   onRecordIncoming,
   onSaveCategoryInPlace,
+  onSaveCategoryWordInPlace,
   onDownloadCategoryExcel,
 }) => {
   const meta = CATEGORY_META[category];
@@ -171,6 +176,16 @@ export const StockTableView: React.FC<StockTableViewProps> = ({
     setIsSavingExcel(true);
     try {
       const msg = await onSaveCategoryInPlace(category, 'xlsx');
+      setSaveNotice(msg);
+    } finally {
+      setIsSavingExcel(false);
+    }
+  };
+
+  const handleSaveWord = async () => {
+    setIsSavingExcel(true);
+    try {
+      const msg = await onSaveCategoryWordInPlace(category);
       setSaveNotice(msg);
     } finally {
       setIsSavingExcel(false);
@@ -302,7 +317,7 @@ export const StockTableView: React.FC<StockTableViewProps> = ({
             onClick={handleSaveWps}
             className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
           >
-            {supportsDesktopFsApi ? (
+            {supportsDesktopFsApi || isWebView ? (
               <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
             ) : (
               <Share2 className="w-3.5 h-3.5 text-emerald-700" />
@@ -310,8 +325,20 @@ export const StockTableView: React.FC<StockTableViewProps> = ({
             {isSavingExcel
               ? 'Menyiapkan...'
               : supportsDesktopFsApi
-              ? 'Save WPS/XLS'
+              ? 'Excel / WPS'
+              : isWebView
+              ? 'Simpan WPS/XLS'
               : 'Buka di WPS HP'}
+          </button>
+          <button
+            type="button"
+            disabled={isSavingExcel}
+            onClick={handleSaveWord}
+            title={`Simpan MS Word (Stok_${meta.fileSlug}.docx)`}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-sky-900 bg-sky-50 border border-sky-200 rounded-lg hover:bg-sky-100 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
+          >
+            <FileText className="w-3.5 h-3.5 text-sky-700" />
+            Word
           </button>
           <button
             type="button"
@@ -348,8 +375,7 @@ export const StockTableView: React.FC<StockTableViewProps> = ({
               Laporan Stok & Gramasi {meta.label}
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              Setiap perubahan otomatis tersimpan di HP & server tanpa hilang saat ditutup. Klik{' '}
-              <strong>{supportsDesktopFsApi ? 'Save WPS/XLS' : 'Buka di WPS HP'}</strong> untuk membuka di aplikasi WPS Office.
+              Setiap perubahan otomatis tersimpan di memori perangkat & server (tanpa perlu download). Gunakan tombol <strong>Excel / WPS</strong> atau <strong>Word</strong> untuk menyimpan dokumen.
             </p>
           </div>
           <div className="text-xs text-slate-500 font-mono tabular-nums">

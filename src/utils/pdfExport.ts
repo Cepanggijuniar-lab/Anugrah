@@ -16,6 +16,13 @@ import {
   getTotalGrams,
 } from '../types/inventory.ts';
 
+import { downloadBytesUniversal } from './universalDownload.ts';
+
+function savePdfUniversal(doc: jsPDF, filename: string): void {
+  const arrayBuf = doc.output('arraybuffer');
+  void downloadBytesUniversal(new Uint8Array(arrayBuf), filename, 'application/pdf');
+}
+
 function getStatusText(item: VegetableItem): string {
   const s = getStockStatus(item);
   if (s === 'kosong') return 'Belum Diisi';
@@ -111,7 +118,7 @@ export function exportStockPDF(
     },
   });
 
-  doc.save(`Laporan_Stok_${meta.fileSlug}_${new Date().toISOString().slice(0, 10)}.pdf`);
+  savePdfUniversal(doc, `Laporan_Stok_${meta.fileSlug}_${new Date().toISOString().slice(0, 10)}.pdf`);
 }
 
 export function exportPrepPDF(prep: PrepRecord): void {
@@ -180,7 +187,167 @@ export function exportPrepPDF(prep: PrepRecord): void {
   doc.text(`Note : ${prep.note || '-'}`, 24, Math.min(282, finalY + 10));
 
   const safeMenu = (prep.namaMenu || 'Prep').replace(/[^a-zA-Z0-9_-]+/g, '_');
-  doc.save(`Form_Prep_${safeMenu}_${prep.tanggal || 'hari_ini'}.pdf`);
+  savePdfUniversal(doc, `Form_Prep_${safeMenu}_${prep.tanggal || 'hari_ini'}.pdf`);
+}
+
+function drawHalfA4PrepForm(
+  doc: jsPDF,
+  prep: PrepRecord,
+  offsetX: number,
+  halfWidth: number
+): void {
+  // Top grey title box matching "FORM PREPAREAN DAPUR"
+  doc.setFillColor(212, 215, 221);
+  doc.setDrawColor(30, 41, 59);
+  doc.setLineWidth(0.3);
+  doc.rect(offsetX, 8, halfWidth, 8.5, 'FD');
+  doc.setTextColor(15, 23, 42);
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(9.5);
+  doc.text('FORM PREPAREAN DAPUR', offsetX + halfWidth / 2, 13.6, { align: 'center' });
+
+  // 4 metadata lines matching aligned colons in reference image
+  const metaRows: Array<[string, string]> = [
+    ['Divisi', prep.divisi || ''],
+    ['Tanggal', prep.tanggal || ''],
+    ['Nama Menu', prep.namaMenu || '-'],
+    ['Nama', prep.nama || ''],
+  ];
+  doc.setFontSize(8.2);
+  let y = 21.5;
+  metaRows.forEach(([label, val]) => {
+    doc.setFont('helvetica', 'normal');
+    doc.text(label, offsetX + 18, y);
+    doc.text(':', offsetX + 44, y);
+    doc.setFont('helvetica', 'bold');
+    doc.text(val, offsetX + 47, y);
+    y += 4.6;
+  });
+
+  const rowsCount = Math.max(20, prep.rows.length);
+  const body = Array.from({ length: rowsCount }, (_, idx) => {
+    const r = prep.rows[idx];
+    return [
+      String(idx + 1),
+      r?.materialName || '',
+      r?.qty !== undefined && r?.qty !== '' ? formatNumber(Number(r.qty)) : '',
+      r?.unit || '',
+    ];
+  });
+
+  const cNo = 13;
+  const cUnit = 26;
+  const cQty = 26;
+  const cName = halfWidth - cNo - cQty - cUnit;
+
+  autoTable(doc, {
+    startY: 40,
+    margin: { left: offsetX, right: doc.internal.pageSize.getWidth() - (offsetX + halfWidth) },
+    tableWidth: halfWidth,
+    head: [['No.', 'Nama Bahan', 'Qty', 'Unit']],
+    body,
+    foot: [
+      [
+        '',
+        'Total hasil akhir (gramasi total)',
+        {
+          content: prep.totalFinalGrams > 0 ? `${formatNumber(prep.totalFinalGrams)} gram` : '',
+          colSpan: 2,
+          styles: { halign: 'center' },
+        },
+      ],
+      [
+        '',
+        'Total pack',
+        {
+          content: prep.totalPack > 0 && prep.totalFinalGrams > 0 ? `${formatNumber(prep.totalPack)} pack` : '',
+          colSpan: 2,
+          styles: { halign: 'center' },
+        },
+      ],
+      [
+        '',
+        'Gramasi per pack',
+        {
+          content: prep.gramsPerPack > 0 ? `${formatNumber(prep.gramsPerPack)} gram/pack` : '',
+          colSpan: 2,
+          styles: { halign: 'center' },
+        },
+      ],
+    ],
+    theme: 'grid',
+    headStyles: {
+      fillColor: [212, 215, 221],
+      textColor: [15, 23, 42],
+      fontStyle: 'bold',
+      halign: 'center',
+      lineColor: [30, 41, 59],
+      lineWidth: 0.25,
+    },
+    footStyles: {
+      fillColor: [212, 215, 221],
+      textColor: [15, 23, 42],
+      fontStyle: 'bold',
+      halign: 'center',
+      lineColor: [30, 41, 59],
+      lineWidth: 0.25,
+    },
+    styles: {
+      fontSize: 7.6,
+      cellPadding: 1.25,
+      lineColor: [30, 41, 59],
+      lineWidth: 0.22,
+      textColor: [15, 23, 42],
+      fillColor: [255, 255, 255],
+    },
+    columnStyles: {
+      0: { halign: 'center', cellWidth: cNo },
+      1: { halign: 'left', cellWidth: cName },
+      2: { halign: 'center', cellWidth: cQty },
+      3: { halign: 'center', cellWidth: cUnit },
+    },
+  });
+
+  const tableBottom =
+    (doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? 182;
+  const noteY = Math.min(194, tableBottom + 6.5);
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(8.2);
+  doc.setTextColor(15, 23, 42);
+  doc.text('Note :', offsetX + 18, noteY);
+
+  doc.setDrawColor(30, 41, 59);
+  doc.setLineWidth(0.25);
+  const lineStart = offsetX + 29;
+  const lineEnd = offsetX + 84;
+  doc.line(lineStart, noteY + 0.6, lineEnd, noteY + 0.6);
+  doc.line(offsetX + 18, noteY + 5.6, lineEnd, noteY + 5.6);
+
+  if (prep.note) {
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7.8);
+    doc.text(prep.note.slice(0, 60), lineStart + 1, noteY - 0.5);
+  }
+}
+
+export function exportPrepPrint2UpPDF(
+  leftPrep: PrepRecord,
+  rightPrep?: PrepRecord
+): void {
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+  const pageWidth = doc.internal.pageSize.getWidth(); // 297mm
+  const marginX = 9;
+  const centerGap = 13;
+  const halfWidth = (pageWidth - marginX * 2 - centerGap) / 2; // ~133mm each
+
+  drawHalfA4PrepForm(doc, leftPrep, marginX, halfWidth);
+  drawHalfA4PrepForm(doc, rightPrep ?? leftPrep, marginX + halfWidth + centerGap, halfWidth);
+
+  const safeMenu = (leftPrep.namaMenu || 'Prep').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  savePdfUniversal(
+    doc,
+    `Print_Prep_2Up_A4_${safeMenu}_${leftPrep.tanggal || 'hari_ini'}.pdf`
+  );
 }
 
 export function exportFullReportPDF(state: AppStoreState, monthFilter: string): void {
@@ -313,5 +480,5 @@ export function exportFullReportPDF(state: AppStoreState, monthFilter: string): 
     styles: { fontSize: 8.5, cellPadding: 2.2 },
   });
 
-  doc.save(`Laporan_Lengkap_DapurStok_${new Date().toISOString().slice(0, 10)}.pdf`);
+  savePdfUniversal(doc, `Laporan_Lengkap_DapurStok_${new Date().toISOString().slice(0, 10)}.pdf`);
 }

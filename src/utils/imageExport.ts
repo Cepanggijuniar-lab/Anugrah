@@ -13,17 +13,12 @@ import {
   getTotalGrams,
 } from '../types/inventory.ts';
 
+import { downloadCanvasUniversal } from './universalDownload.ts';
+
 export type ImageExportFormat = 'png' | 'jpg';
 
 function triggerCanvasDownload(canvas: HTMLCanvasElement, filename: string, format: ImageExportFormat): void {
-  const mime = format === 'jpg' ? 'image/jpeg' : 'image/png';
-  const dataUrl = canvas.toDataURL(mime, 0.98);
-  const link = document.createElement('a');
-  link.download = `${filename}.${format}`;
-  link.href = dataUrl;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
+  downloadCanvasUniversal(canvas, filename, format);
 }
 
 function drawTextEllipsis(
@@ -434,6 +429,231 @@ export function exportPrepFormImage(prep: PrepRecord, format: ImageExportFormat)
 
   const safeMenu = (prep.namaMenu || 'Form_Prep').replace(/[^a-zA-Z0-9_-]+/g, '_');
   triggerCanvasDownload(canvas, `Form_Prep_${safeMenu}_${prep.tanggal || 'hari_ini'}`, format);
+}
+
+function drawCanvasHalfA4Prep(
+  ctx: CanvasRenderingContext2D,
+  prep: PrepRecord,
+  offsetX: number,
+  halfW: number
+): void {
+  const topY = 44;
+  const bannerH = 38;
+
+  // Grey banner "FORM PREPAREAN DAPUR"
+  ctx.fillStyle = '#D4D7DD';
+  ctx.fillRect(offsetX, topY, halfW, bannerH);
+  ctx.strokeStyle = '#1E293B';
+  ctx.lineWidth = 1.4;
+  ctx.strokeRect(offsetX, topY, halfW, bannerH);
+
+  ctx.fillStyle = '#0F172A';
+  ctx.font = '700 15px "Plus Jakarta Sans", system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('FORM PREPAREAN DAPUR', offsetX + halfW / 2, topY + 24);
+
+  // Metadata rows
+  const metaRows: Array<[string, string]> = [
+    ['Divisi', prep.divisi || ''],
+    ['Tanggal', prep.tanggal || ''],
+    ['Nama Menu', prep.namaMenu || '-'],
+    ['Nama', prep.nama || ''],
+  ];
+  ctx.textAlign = 'left';
+  metaRows.forEach(([label, val], idx) => {
+    const y = topY + bannerH + 26 + idx * 24;
+    ctx.fillStyle = '#0F172A';
+    ctx.font = '500 13px "Plus Jakarta Sans", system-ui, sans-serif';
+    ctx.fillText(label, offsetX + 92, y);
+    ctx.fillText(':', offsetX + 245, y);
+    ctx.font = '600 13px "Plus Jakarta Sans", system-ui, sans-serif';
+    drawTextEllipsis(ctx, val, offsetX + 260, y, halfW - 270, 'left');
+  });
+
+  // Table geometry
+  const tableStartY = topY + bannerH + 116;
+  const tableHeaderH = 32;
+  const rowH = 29;
+  const rowsToDraw = Math.max(20, prep.rows.length);
+  const cNo = 72;
+  const cQty = 140;
+  const cUnit = 140;
+  const cName = halfW - cNo - cQty - cUnit;
+  const cols = [
+    { label: 'No.', w: cNo, align: 'center' as CanvasTextAlign },
+    { label: 'Nama Bahan', w: cName, align: 'left' as CanvasTextAlign },
+    { label: 'Qty', w: cQty, align: 'center' as CanvasTextAlign },
+    { label: 'Unit', w: cUnit, align: 'center' as CanvasTextAlign },
+  ];
+
+  // Table header
+  ctx.fillStyle = '#D4D7DD';
+  ctx.fillRect(offsetX, tableStartY, halfW, tableHeaderH);
+  ctx.fillStyle = '#0F172A';
+  ctx.font = '700 12.5px "Plus Jakarta Sans", system-ui, sans-serif';
+  let cx = offsetX;
+  cols.forEach((c) => {
+    const tx = c.align === 'center' ? cx + c.w / 2 : cx + 10;
+    drawTextEllipsis(ctx, c.label, tx, tableStartY + 21, c.w - 14, c.align);
+    ctx.strokeStyle = '#1E293B';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(cx, tableStartY);
+    ctx.lineTo(cx, tableStartY + tableHeaderH);
+    ctx.stroke();
+    cx += c.w;
+  });
+
+  // 20 rows
+  for (let i = 0; i < rowsToDraw; i++) {
+    const r = prep.rows[i];
+    const ry = tableStartY + tableHeaderH + i * rowH;
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(offsetX, ry, halfW, rowH);
+
+    const vals = [
+      String(i + 1),
+      r?.materialName || '',
+      r?.qty !== undefined && r?.qty !== '' ? formatNumber(Number(r.qty)) : '',
+      r?.unit || '',
+    ];
+
+    cx = offsetX;
+    vals.forEach((v, ci) => {
+      const c = cols[ci];
+      const tx = c.align === 'center' ? cx + c.w / 2 : cx + 10;
+      ctx.fillStyle = '#0F172A';
+      ctx.font =
+        ci === 2
+          ? '600 12.5px "JetBrains Mono", monospace'
+          : '500 12.5px "Plus Jakarta Sans", system-ui, sans-serif';
+      drawTextEllipsis(ctx, v, tx, ry + 19, c.w - 14, c.align);
+
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(cx, ry);
+      ctx.lineTo(cx, ry + rowH);
+      ctx.stroke();
+      cx += c.w;
+    });
+
+    ctx.strokeStyle = '#334155';
+    ctx.beginPath();
+    ctx.moveTo(offsetX, ry + rowH);
+    ctx.lineTo(offsetX + halfW, ry + rowH);
+    ctx.stroke();
+  }
+
+  // 3 Grey summary footer rows
+  const sumStartY = tableStartY + tableHeaderH + rowsToDraw * rowH;
+  const summaryDefs = [
+    [
+      'Total hasil akhir (gramasi total)',
+      prep.totalFinalGrams > 0 ? `${formatNumber(prep.totalFinalGrams)} gram` : '',
+    ],
+    [
+      'Total pack',
+      prep.totalPack > 0 && prep.totalFinalGrams > 0 ? `${formatNumber(prep.totalPack)} pack` : '',
+    ],
+    [
+      'Gramasi per pack',
+      prep.gramsPerPack > 0 ? `${formatNumber(prep.gramsPerPack)} gram/pack` : '',
+    ],
+  ];
+
+  summaryDefs.forEach(([label, value], sIdx) => {
+    const sy = sumStartY + sIdx * rowH;
+    ctx.fillStyle = '#D4D7DD';
+    ctx.fillRect(offsetX, sy, halfW, rowH);
+
+    ctx.strokeStyle = '#334155';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(offsetX + cols[0].w, sy);
+    ctx.lineTo(offsetX + cols[0].w, sy + rowH);
+    ctx.moveTo(offsetX + cols[0].w + cols[1].w, sy);
+    ctx.lineTo(offsetX + cols[0].w + cols[1].w, sy + rowH);
+    ctx.moveTo(offsetX, sy + rowH);
+    ctx.lineTo(offsetX + halfW, sy + rowH);
+    ctx.stroke();
+
+    ctx.fillStyle = '#0F172A';
+    ctx.font = '700 12px "Plus Jakarta Sans", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(label, offsetX + cols[0].w + cols[1].w / 2, sy + 19);
+
+    ctx.font = '700 12.5px "JetBrains Mono", monospace';
+    ctx.fillText(
+      value,
+      offsetX + cols[0].w + cols[1].w + (cols[2].w + cols[3].w) / 2,
+      sy + 19
+    );
+  });
+
+  // Outer crisp border around table
+  ctx.strokeStyle = '#0F172A';
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(
+    offsetX,
+    tableStartY,
+    halfW,
+    tableHeaderH + (rowsToDraw + 3) * rowH
+  );
+
+  // Note lines below table
+  const noteY = sumStartY + 3 * rowH + 34;
+  ctx.fillStyle = '#0F172A';
+  ctx.font = '500 13px "Plus Jakarta Sans", system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('Note :', offsetX + 92, noteY);
+
+  ctx.strokeStyle = '#0F172A';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.moveTo(offsetX + 138, noteY + 3);
+  ctx.lineTo(offsetX + 410, noteY + 3);
+  ctx.moveTo(offsetX + 92, noteY + 28);
+  ctx.lineTo(offsetX + 410, noteY + 28);
+  ctx.stroke();
+
+  if (prep.note) {
+    ctx.font = '500 12.5px "Plus Jakarta Sans", system-ui, sans-serif';
+    drawTextEllipsis(ctx, prep.note, offsetX + 144, noteY - 1, 260, 'left');
+  }
+}
+
+export function exportPrepPrint2UpImage(
+  leftPrep: PrepRecord,
+  format: ImageExportFormat,
+  rightPrep?: PrepRecord
+): void {
+  const scale = 2; // 2x on 1680x1188 = 3360x2376 ultra-crisp A4 Landscape 300dpi equivalent
+  const width = 1680;
+  const height = 1188;
+  const marginX = 48;
+  const gap = 84;
+  const halfW = (width - marginX * 2 - gap) / 2;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width * scale;
+  canvas.height = height * scale;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+
+  ctx.scale(scale, scale);
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, width, height);
+
+  drawCanvasHalfA4Prep(ctx, leftPrep, marginX, halfW);
+  drawCanvasHalfA4Prep(ctx, rightPrep ?? leftPrep, marginX + halfW + gap, halfW);
+
+  const safeMenu = (leftPrep.namaMenu || 'Form_Prep').replace(/[^a-zA-Z0-9_-]+/g, '_');
+  triggerCanvasDownload(
+    canvas,
+    `Print_Prep_2Up_A4_${safeMenu}_${leftPrep.tanggal || 'hari_ini'}`,
+    format
+  );
 }
 
 export function exportDashboardImage(state: AppStoreState, format: ImageExportFormat): void {

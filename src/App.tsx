@@ -18,6 +18,7 @@ import {
 import { DashboardView } from './components/DashboardView.tsx';
 import { ExportSyncView } from './components/ExportSyncView.tsx';
 import { PrepFormView } from './components/PrepFormView.tsx';
+import { PrepHalfForm } from './components/PrepPrintSheet.tsx';
 import { ShoppingHistoryView } from './components/ShoppingHistoryView.tsx';
 import { StockTableView } from './components/StockTableView.tsx';
 import { CURRENT_SCHEMA_VERSION, createInitialStoreState } from './data/initialData.ts';
@@ -49,10 +50,24 @@ import {
   ensureHandleWritePermission,
   loadDirectoryHandle,
   loadMasterFileHandle,
+  loadStoreBackupIdb,
   saveDirectoryHandle,
   saveMasterFileHandle,
+  saveStoreBackupIdb,
   writeBytesToFileHandle,
 } from './utils/fsHandles.ts';
+import {
+  downloadBytesUniversal,
+  isAndroidWebView,
+  isInIframe,
+  isMobileDevice,
+} from './utils/universalDownload.ts';
+import {
+  DOCX_MIME,
+  buildCategoryWordUint8Array,
+  buildMasterWordUint8Array,
+} from './utils/wordExport.ts';
+import { exportPrepPrint2UpPDF } from './utils/pdfExport.ts';
 import {
   buildCategoryWorkbookUint8Array,
   buildWorkbookUint8Array,
@@ -123,15 +138,15 @@ function persistLocalBackup(state: AppStoreState): void {
   try {
     localStorage.setItem(LOCAL_STORAGE_STATE_KEY, JSON.stringify(state));
   } catch {
-    // Ignore
+    // Ignore quota errors; IndexedDB handles full storage
   }
+  void saveStoreBackupIdb(state);
 }
 
 function detectSupportsDesktopFsApi(): boolean {
   if (typeof window === 'undefined') return false;
   const win = window as WindowWithFilePickers;
-  const isTouchMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
-  return Boolean(win.showDirectoryPicker && !isTouchMobile);
+  return Boolean(win.showDirectoryPicker && !isMobileDevice());
 }
 
 const TAB_META: Record<WorkspaceTab, { label: string; title: string }> = {
@@ -157,6 +172,8 @@ export default function App() {
   const [syncState, setSyncState] = useState<'idle' | 'saving' | 'saved' | 'error'>('saved');
 
   const supportsDesktopFsApi = useMemo(() => detectSupportsDesktopFsApi(), []);
+  const inIframe = useMemo(() => isInIframe(), []);
+  const isWebView = useMemo(() => isAndroidWebView(), []);
 
   // Pre-cached File objects so mobile navigator.share() fires synchronously on tap!
   const cachedExcelFilesRef = useRef<Record<string, File>>({});
@@ -246,47 +263,51 @@ export default function App() {
     })();
   }, [supportsDesktopFsApi]);
 
-  // Hydrate & reconcile localStorage vs server
+  // Hydrate & reconcile IndexedDB + localStorage vs server
   useEffect(() => {
     let cancelled = false;
     const localBackup = loadLocalBackupState();
 
-    fetch('/api/state')
-      .then((res) => {
-        if (!res.ok) throw new Error('Failed to load state');
-        return res.json() as Promise<AppStoreState>;
-      })
-      .then((serverData) => {
+    Promise.all([
+      loadStoreBackupIdb(),
+      fetch('/api/state')
+        .then((res) => {
+          if (!res.ok) throw new Error('Failed to load state');
+          return res.json() as Promise<AppStoreState>;
+        })
+        .catch(() => null),
+    ])
+      .then(([idbBackup, serverData]) => {
         if (cancelled) return;
-        const validServer =
-          serverData &&
-          serverData.schemaVersion === CURRENT_SCHEMA_VERSION &&
-          Array.isArray(serverData.vegetables);
-
-        if (localBackup && validServer) {
-          const localTime = Date.parse(localBackup.lastUpdated) || 0;
-          const serverTime = Date.parse(serverData.lastUpdated) || 0;
-          if (localTime > serverTime || localBackup.syncRevision > serverData.syncRevision) {
-            setStore(localBackup);
-            fetch('/api/state', {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(localBackup),
-            }).catch(() => {});
-          } else {
-            setStore(serverData);
-            persistLocalBackup(serverData);
+        const candidates: AppStoreState[] = [];
+        for (const cand of [localBackup, idbBackup, serverData]) {
+          if (
+            cand &&
+            cand.schemaVersion === CURRENT_SCHEMA_VERSION &&
+            Array.isArray(cand.vegetables)
+          ) {
+            candidates.push(cand);
           }
-        } else if (validServer) {
-          setStore(serverData);
-          persistLocalBackup(serverData);
-        } else if (localBackup) {
-          setStore(localBackup);
         }
-      })
-      .catch(() => {
-        if (!cancelled && localBackup) {
-          setStore(localBackup);
+        if (candidates.length === 0) return;
+
+        candidates.sort((a, b) => {
+          if (b.syncRevision !== a.syncRevision) return b.syncRevision - a.syncRevision;
+          return (Date.parse(b.lastUpdated) || 0) - (Date.parse(a.lastUpdated) || 0);
+        });
+
+        const winner = candidates[0];
+        setStore(winner);
+        persistLocalBackup(winner);
+
+        const serverTime = serverData ? Date.parse(serverData.lastUpdated) || 0 : 0;
+        const winnerTime = Date.parse(winner.lastUpdated) || 0;
+        if (!serverData || winner.syncRevision > serverData.syncRevision || winnerTime > serverTime) {
+          fetch('/api/state', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(winner),
+          }).catch(() => {});
         }
       })
       .finally(() => {
@@ -301,20 +322,32 @@ export default function App() {
     };
   }, []);
 
-  // Flush unsaved edits immediately if tab is closed accidentally
+  // Flush unsaved edits immediately if tab or APK is closed/hidden
   useEffect(() => {
     const flushOnClose = () => {
-      persistLocalBackup(latestStoreRef.current);
+      const snapshot = latestStoreRef.current;
+      persistLocalBackup(snapshot);
       if (hasDirtyUnsyncedRef.current) {
+        const json = JSON.stringify(snapshot);
+        try {
+          if (navigator.sendBeacon) {
+            navigator.sendBeacon(
+              '/api/state',
+              new Blob([json], { type: 'application/json' })
+            );
+          }
+        } catch {
+          // Ignore beacon errors
+        }
         try {
           fetch('/api/state', {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(latestStoreRef.current),
+            body: json,
             keepalive: true,
           }).catch(() => {});
         } catch {
-          // LocalStorage already saved synchronously
+          // Local backup already persisted synchronously
         }
       }
     };
@@ -354,6 +387,11 @@ export default function App() {
       });
       await writeBytesToFileHandle(masterHandle, await buildWorkbookUint8Array(nextState, 'xlsx'));
 
+      const masterWordHandle = await dirHandle.getFileHandle('Laporan_DapurStok_Master.docx', {
+        create: true,
+      });
+      await writeBytesToFileHandle(masterWordHandle, await buildMasterWordUint8Array(nextState));
+
       for (const cat of INVENTORY_CATEGORIES) {
         const meta = CATEGORY_META[cat];
         const catHandle = await dirHandle.getFileHandle(`Stok_${meta.fileSlug}.xlsx`, {
@@ -363,10 +401,18 @@ export default function App() {
           catHandle,
           await buildCategoryWorkbookUint8Array(nextState, cat, 'xlsx')
         );
+
+        const catWordHandle = await dirHandle.getFileHandle(`Stok_${meta.fileSlug}.docx`, {
+          create: true,
+        });
+        await writeBytesToFileHandle(
+          catWordHandle,
+          await buildCategoryWordUint8Array(nextState, cat)
+        );
       }
 
       setLocalAutoSaveStatus(
-        `Seluruh 4 jenis & Master otomatis menimpa folder "${dirHandle.name}" pada ${new Date().toLocaleTimeString('id-ID')} (tanpa duplikat).`
+        `Seluruh file MS Excel (.xlsx) & MS Word (.docx) otomatis menimpa folder "${dirHandle.name}" pada ${new Date().toLocaleTimeString('id-ID')} (tanpa duplikat).`
       );
       return true;
     },
@@ -437,7 +483,7 @@ export default function App() {
             setSyncState('error');
           }
         }
-      }, 250);
+      }, 150);
     },
     [writeToLocalTargets]
   );
@@ -852,48 +898,62 @@ export default function App() {
     await clearMasterFileHandle();
   }, []);
 
+  const handleForceSyncNow = useCallback(async (): Promise<string> => {
+    const current = latestStoreRef.current;
+    persistLocalBackup(current);
+    setSyncState('saving');
+    try {
+      const res = await fetch('/api/state', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(current),
+      });
+      if (!res.ok) throw new Error('Sync failed');
+      await writeToLocalTargets(current);
+      hasDirtyUnsyncedRef.current = false;
+      setSyncState('saved');
+      return `Data & file master (.xlsx & .docx) tersimpan otomatis pada ${new Date().toLocaleTimeString('id-ID')} (tanpa download & tanpa duplikat).`;
+    } catch {
+      setSyncState('error');
+      return 'Data aman tersimpan di memori perangkat (IndexedDB & LocalStorage) dan akan otomatis sinkron saat server terhubung.';
+    }
+  }, [writeToLocalTargets]);
+
   const handleDownloadExcel = useCallback(
     async (format: 'xlsx' | 'xls') => {
-      const bytes = await buildWorkbookUint8Array(store, format);
-      const mime =
-        format === 'xls'
-          ? 'application/vnd.ms-excel'
-          : XLSX_MIME;
-      const blob = new Blob([bytes.slice().buffer], { type: mime });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `Tabel_Stok_Dapur_Master.${format}`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      const bytes = await buildWorkbookUint8Array(latestStoreRef.current, format);
+      const mime = format === 'xls' ? 'application/vnd.ms-excel' : XLSX_MIME;
+      await downloadBytesUniversal(bytes, `Tabel_Stok_Dapur_Master.${format}`, mime);
     },
-    [store]
+    []
   );
 
   const handleDownloadCategoryExcel = useCallback(
     async (category: InventoryCategory, format: 'xlsx' | 'xls') => {
       const meta = CATEGORY_META[category];
-      const bytes = await buildCategoryWorkbookUint8Array(store, category, format);
-      const mime =
-        format === 'xls'
-          ? 'application/vnd.ms-excel'
-          : XLSX_MIME;
-      const blob = new Blob([bytes.slice().buffer], { type: mime });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `Stok_${meta.fileSlug}.${format}`;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      const bytes = await buildCategoryWorkbookUint8Array(
+        latestStoreRef.current,
+        category,
+        format
+      );
+      const mime = format === 'xls' ? 'application/vnd.ms-excel' : XLSX_MIME;
+      await downloadBytesUniversal(bytes, `Stok_${meta.fileSlug}.${format}`, mime);
     },
-    [store]
+    []
   );
 
-  // Instant Share / Open in WPS Office HP using pre-cached File (preserves user gesture!)
+  const handleDownloadWord = useCallback(async () => {
+    const bytes = await buildMasterWordUint8Array(latestStoreRef.current);
+    await downloadBytesUniversal(bytes, 'Laporan_DapurStok_Master.docx', DOCX_MIME);
+  }, []);
+
+  const handleDownloadCategoryWord = useCallback(async (category: InventoryCategory) => {
+    const meta = CATEGORY_META[category];
+    const bytes = await buildCategoryWordUint8Array(latestStoreRef.current, category);
+    await downloadBytesUniversal(bytes, `Stok_${meta.fileSlug}.docx`, DOCX_MIME);
+  }, []);
+
+  // Instant Share / Open in WPS HP or WebIntoApp APK HTTP Download
   const handleShareToWpsMobile = useCallback(
     async (target: 'master' | InventoryCategory): Promise<string> => {
       const fileName =
@@ -914,7 +974,8 @@ export default function App() {
         canShare?: (data: ShareData) => boolean;
       };
 
-      if (nav.share && (!nav.canShare || nav.canShare({ files: [fileToShare] }))) {
+      // Android WebView (WebIntoApp APK) does not support navigator.share({ files }) cleanly -> use HTTP download bridge!
+      if (!isWebView && nav.share && (!nav.canShare || nav.canShare({ files: [fileToShare] }))) {
         try {
           await nav.share({
             files: [fileToShare],
@@ -927,7 +988,7 @@ export default function App() {
           if (errName === 'AbortError') {
             return 'Berbagi ke WPS HP dibatalkan.';
           }
-          // Fall through to direct download
+          // Fall through to universal HTTP download
         }
       }
 
@@ -936,26 +997,24 @@ export default function App() {
       } else {
         await handleDownloadCategoryExcel(target, 'xlsx');
       }
-      return `File "${fileName}" diunduh — silakan buka lewat aplikasi WPS Office HP.`;
+      return `File "${fileName}" diunduh — silakan buka dari folder Download / aplikasi WPS Office di HP.`;
     },
-    [handleDownloadCategoryExcel, handleDownloadExcel]
+    [handleDownloadCategoryExcel, handleDownloadExcel, isWebView]
   );
 
-  // Smart Save handler: Desktop Folder overwrite if linked, otherwise WPS HP Share / Download + server auto-save
+  // Smart Save handler: Desktop Folder overwrite if linked, otherwise WPS HP Share / HTTP Download
   const handleSaveCategoryInPlace = useCallback(
     async (category: InventoryCategory, format: 'xlsx' | 'xls'): Promise<string> => {
       const meta = CATEGORY_META[category];
       const fileName = `Stok_${meta.fileSlug}.${format}`;
       const currentState = latestStoreRef.current;
 
-      // Sync to server quietly in background
       fetch('/api/state', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(currentState),
       }).catch(() => {});
 
-      // 1. Desktop Folder connected -> overwrite exact file in-place without duplicates
       const dirHandle = exportDirHandleRef.current;
       if (dirHandle) {
         const ok = await ensureHandleWritePermission(dirHandle, true);
@@ -968,22 +1027,21 @@ export default function App() {
         }
       }
 
-      // 2. Desktop Save File Picker (only if not on mobile touch)
       const win = window as WindowWithFilePickers;
-      if (supportsDesktopFsApi && win.showSaveFilePicker) {
+      if (supportsDesktopFsApi && !inIframe && win.showSaveFilePicker) {
         try {
           const bytes = await buildCategoryWorkbookUint8Array(currentState, category, format);
           const picked = await win.showSaveFilePicker({
             suggestedName: fileName,
             types: [
               {
-                description: 'WPS / Excel Spreadsheet (.xlsx)',
+                description: 'MS Excel / WPS Spreadsheet (.xlsx)',
                 accept: { [XLSX_MIME]: ['.xlsx'] },
               },
             ],
           });
           await writeBytesToFileHandle(picked, bytes);
-          return `Tersimpan menimpa file "${picked.name}" tanpa membuat duplikat.`;
+          return `Tersimpan menimpa file "${picked.name}" di PC tanpa membuat duplikat.`;
         } catch (err) {
           const name = err instanceof Error ? err.name : '';
           if (name === 'AbortError') {
@@ -992,10 +1050,101 @@ export default function App() {
         }
       }
 
-      // 3. On HP / Mobile (or iframe): Open straight in WPS HP via native Share or direct file download!
+      if (supportsDesktopFsApi) {
+        await handleDownloadCategoryExcel(category, format);
+        return `File MS Excel "${fileName}" berhasil diunduh ke komputer Anda.`;
+      }
+
       return handleShareToWpsMobile(category);
     },
-    [handleShareToWpsMobile, supportsDesktopFsApi]
+    [handleDownloadCategoryExcel, handleShareToWpsMobile, inIframe, supportsDesktopFsApi]
+  );
+
+  const handleSaveCategoryWordInPlace = useCallback(
+    async (category: InventoryCategory): Promise<string> => {
+      const meta = CATEGORY_META[category];
+      const fileName = `Stok_${meta.fileSlug}.docx`;
+      const currentState = latestStoreRef.current;
+
+      const dirHandle = exportDirHandleRef.current;
+      if (dirHandle) {
+        const ok = await ensureHandleWritePermission(dirHandle, true);
+        if (ok) {
+          setDirNeedsPermission(false);
+          const bytes = await buildCategoryWordUint8Array(currentState, category);
+          const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
+          await writeBytesToFileHandle(fileHandle, bytes);
+          return `MS Word "${fileName}" tersimpan menimpa folder "${dirHandle.name}" tanpa duplikat.`;
+        }
+      }
+
+      const win = window as WindowWithFilePickers;
+      if (supportsDesktopFsApi && !inIframe && win.showSaveFilePicker) {
+        try {
+          const bytes = await buildCategoryWordUint8Array(currentState, category);
+          const picked = await win.showSaveFilePicker({
+            suggestedName: fileName,
+            types: [
+              {
+                description: 'Microsoft Word (.docx)',
+                accept: { [DOCX_MIME]: ['.docx'] },
+              },
+            ],
+          });
+          await writeBytesToFileHandle(picked, bytes);
+          return `MS Word tersimpan menimpa file "${picked.name}" tanpa duplikat.`;
+        } catch (err) {
+          const name = err instanceof Error ? err.name : '';
+          if (name === 'AbortError') {
+            return 'Penyimpanan MS Word dibatalkan.';
+          }
+        }
+      }
+
+      await handleDownloadCategoryWord(category);
+      return `Dokumen MS Word "${fileName}" berhasil diunduh.`;
+    },
+    [handleDownloadCategoryWord, inIframe, supportsDesktopFsApi]
+  );
+
+  const [printPrepPair, setPrintPrepPair] = useState<{
+    left: PrepRecord;
+    right: PrepRecord;
+  } | null>(null);
+
+  const handleTriggerPrepPrint2Up = useCallback(
+    (leftPrep: PrepRecord, rightPrep?: PrepRecord): 'apk-pdf' | 'browser-print' => {
+      const pair = { left: leftPrep, right: rightPrep ?? leftPrep };
+      setPrintPrepPair(pair);
+
+      // Android WebView (WebIntoApp APK) does not implement window.print() reliably -> generate 2-up A4 Landscape PDF via HTTP download!
+      if (isWebView) {
+        exportPrepPrint2UpPDF(pair.left, pair.right);
+        return 'apk-pdf';
+      }
+
+      document.body.classList.add('printing-prep-2up');
+      let cleaned = false;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        document.body.classList.remove('printing-prep-2up');
+        window.removeEventListener('afterprint', cleanup);
+      };
+      window.addEventListener('afterprint', cleanup);
+
+      window.setTimeout(() => {
+        try {
+          window.print();
+        } catch {
+          exportPrepPrint2UpPDF(pair.left, pair.right);
+        }
+        window.setTimeout(cleanup, 1500);
+      }, 90);
+
+      return 'browser-print';
+    },
+    [isWebView]
   );
 
   const stockNavItems: Array<{ id: InventoryCategory; label: string; icon: React.ReactNode }> = [
@@ -1021,7 +1170,8 @@ export default function App() {
   }, [store.vegetables, activeTab]);
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex">
+    <>
+      <div className="min-h-screen bg-slate-50 text-slate-900 flex app-shell-root">
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:flex-col lg:w-60 lg:fixed lg:inset-y-0 bg-white border-r border-slate-200 z-30">
         <div className="h-16 px-5 flex items-center border-b border-slate-200">
@@ -1292,14 +1442,24 @@ export default function App() {
             </div>
 
             {supportsDesktopFsApi ? (
-              <button
-                type="button"
-                onClick={() => handleDownloadExcel('xlsx')}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-teal-700 rounded-lg hover:bg-teal-800 transition-colors whitespace-nowrap shrink-0"
-              >
-                <Download className="w-3.5 h-3.5" />
-                Unduh Master WPS/XLSX
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleDownloadExcel('xlsx')}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-teal-700 rounded-lg hover:bg-teal-800 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Excel (.XLSX)
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadWord}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-900 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Word (.DOCX)
+                </button>
+              </div>
             ) : (
               <button
                 type="button"
@@ -1307,7 +1467,7 @@ export default function App() {
                 className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-teal-700 rounded-lg hover:bg-teal-800 transition-colors whitespace-nowrap shrink-0"
               >
                 <Share2 className="w-3.5 h-3.5" />
-                <span>Buka di WPS HP</span>
+                <span>{isWebView ? 'Simpan WPS/XLS' : 'Buka di WPS HP'}</span>
               </button>
             )}
           </div>
@@ -1386,11 +1546,13 @@ export default function App() {
                   category={activeTab}
                   items={currentCategoryItems}
                   supportsDesktopFsApi={supportsDesktopFsApi}
+                  isWebView={isWebView}
                   onUpdateItem={handleUpdateVegetable}
                   onAddItem={handleAddVegetable}
                   onDeleteItem={handleDeleteVegetable}
                   onRecordIncoming={handleRecordIncoming}
                   onSaveCategoryInPlace={handleSaveCategoryInPlace}
+                  onSaveCategoryWordInPlace={handleSaveCategoryWordInPlace}
                   onDownloadCategoryExcel={handleDownloadCategoryExcel}
                 />
               )}
@@ -1406,8 +1568,10 @@ export default function App() {
                 <PrepFormView
                   vegetables={store.vegetables}
                   prepRecords={store.prepRecords}
+                  isWebView={isWebView}
                   onSavePrep={handleSavePrep}
                   onDeletePrep={handleDeletePrep}
+                  onTriggerPrint2Up={handleTriggerPrepPrint2Up}
                 />
               )}
               {activeTab === 'belanja' && (
@@ -1423,10 +1587,13 @@ export default function App() {
                 <ExportSyncView
                   state={store}
                   supportsDesktopFsApi={supportsDesktopFsApi}
+                  inIframe={inIframe}
+                  isWebView={isWebView}
                   connectedDirName={connectedDirName}
                   dirNeedsPermission={dirNeedsPermission}
                   localFileHandleName={localFileHandleName}
                   localAutoSaveStatus={localAutoSaveStatus}
+                  onForceSyncNow={handleForceSyncNow}
                   onConnectExportDirectory={handleConnectExportDirectory}
                   onReconnectDirPermission={handleReconnectDirPermission}
                   onDisconnectExportDirectory={handleDisconnectExportDirectory}
@@ -1434,9 +1601,12 @@ export default function App() {
                   onConnectLocalExcelFile={handleConnectLocalExcelFile}
                   onDisconnectLocalExcelFile={handleDisconnectLocalExcelFile}
                   onSaveCategoryInPlace={handleSaveCategoryInPlace}
+                  onSaveCategoryWordInPlace={handleSaveCategoryWordInPlace}
                   onShareToWpsMobile={handleShareToWpsMobile}
                   onDownloadExcel={handleDownloadExcel}
                   onDownloadCategoryExcel={handleDownloadCategoryExcel}
+                  onDownloadWord={handleDownloadWord}
+                  onDownloadCategoryWord={handleDownloadCategoryWord}
                 />
               )}
             </>
@@ -1444,5 +1614,16 @@ export default function App() {
         </main>
       </div>
     </div>
+
+      {/* Dedicated 2-Up A4 Landscape Print Sheet Portal */}
+      <div id="prep-print-2up-portal" className="hidden">
+        {printPrepPair && (
+          <>
+            <PrepHalfForm prep={printPrepPair.left} compact />
+            <PrepHalfForm prep={printPrepPair.right} compact />
+          </>
+        )}
+      </div>
+    </>
   );
 }

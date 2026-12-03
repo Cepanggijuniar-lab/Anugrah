@@ -2,10 +2,14 @@ import React, { useMemo, useState } from 'react';
 import {
   CheckCircle2,
   ClipboardList,
+  Eye,
+  FileText,
   Image as ImageIcon,
   Plus,
+  Printer,
   RotateCcw,
   Trash2,
+  X,
 } from 'lucide-react';
 import { createEmptyPrepRows } from '../data/initialData.ts';
 import type { PrepRecord, PrepRow, UnitType, VegetableItem } from '../types/inventory.ts';
@@ -18,21 +22,28 @@ import {
   formatNumber,
   getFinalStock,
 } from '../types/inventory.ts';
-import { exportPrepFormImage } from '../utils/imageExport.ts';
-import { exportPrepPDF } from '../utils/pdfExport.ts';
+import { exportPrepFormImage, exportPrepPrint2UpImage } from '../utils/imageExport.ts';
+import { exportPrepPDF, exportPrepPrint2UpPDF } from '../utils/pdfExport.ts';
+import { downloadBytesUniversal } from '../utils/universalDownload.ts';
+import { DOCX_MIME, buildPrepWordUint8Array } from '../utils/wordExport.ts';
+import { PrepHalfForm } from './PrepPrintSheet.tsx';
 
 interface PrepFormViewProps {
   vegetables: VegetableItem[];
   prepRecords: PrepRecord[];
+  isWebView: boolean;
   onSavePrep: (prep: Omit<PrepRecord, 'id' | 'createdAt'>) => void;
   onDeletePrep: (id: string) => void;
+  onTriggerPrint2Up: (leftPrep: PrepRecord, rightPrep?: PrepRecord) => 'apk-pdf' | 'browser-print';
 }
 
 export const PrepFormView: React.FC<PrepFormViewProps> = ({
   vegetables,
   prepRecords,
+  isWebView,
   onSavePrep,
   onDeletePrep,
+  onTriggerPrint2Up,
 }) => {
   const today = new Date().toISOString().slice(0, 10);
 
@@ -46,6 +57,8 @@ export const PrepFormView: React.FC<PrepFormViewProps> = ({
   const [note, setNote] = useState('');
   const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null);
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
+  const [printModalLeft, setPrintModalLeft] = useState<PrepRecord | null>(null);
+  const [rightPairId, setRightPairId] = useState<string>('__same__');
 
   const groupedItems = useMemo(() => {
     return INVENTORY_CATEGORIES.map((cat) => ({
@@ -86,6 +99,36 @@ export const PrepFormView: React.FC<PrepFormViewProps> = ({
     stockDeducted: false,
     createdAt: new Date().toISOString(),
   };
+
+  const handleExportPrepWord = async (rec: PrepRecord) => {
+    const bytes = await buildPrepWordUint8Array(rec);
+    const safeMenu = (rec.namaMenu || 'Form_Prep').replace(/[^a-zA-Z0-9_-]+/g, '_');
+    await downloadBytesUniversal(
+      bytes,
+      `Form_Prep_${safeMenu}_${rec.tanggal || 'hari_ini'}.docx`,
+      DOCX_MIME
+    );
+  };
+
+  const handlePrint2UpDirect = (leftRec: PrepRecord, rightRec?: PrepRecord) => {
+    const mode = onTriggerPrint2Up(leftRec, rightRec);
+    if (mode === 'apk-pdf') {
+      setFeedbackMsg(
+        'PDF Siap Cetak A4 Landscape (2 Tabel) disimpan ke folder Download HP — buka file lalu tekan Cetak/Print di HP atau aplikasi printer Anda.'
+      );
+    }
+  };
+
+  const openPrintPreview2Up = (rec: PrepRecord) => {
+    setPrintModalLeft(rec);
+    setRightPairId('__same__');
+  };
+
+  const resolvedRightPrep = useMemo(() => {
+    if (!printModalLeft) return null;
+    if (rightPairId === '__same__') return printModalLeft;
+    return prepRecords.find((p) => p.id === rightPairId) ?? printModalLeft;
+  }, [printModalLeft, rightPairId, prepRecords]);
 
   const handleSelectMaterial = (index: number, vegId: string) => {
     setRows((prev) => {
@@ -209,6 +252,24 @@ export const PrepFormView: React.FC<PrepFormViewProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              onClick={() => handlePrint2UpDirect(activeDraftRecord)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap shrink-0"
+              title="Cetak langsung 2 tabel berdampingan di kertas A4 Landscape"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              Print A4 (2 Tabel)
+            </button>
+            <button
+              type="button"
+              onClick={() => openPrintPreview2Up(activeDraftRecord)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-teal-900 bg-teal-50 border border-teal-200 rounded-lg hover:bg-teal-100 whitespace-nowrap shrink-0"
+              title="Pratinjau & unduh layout A4 Landscape 2 Tabel (PDF/PNG/JPG)"
+            >
+              <Eye className="w-3.5 h-3.5 text-teal-700" />
+              Pratinjau 2 Tabel
+            </button>
+            <button
+              type="button"
               onClick={handleResetForm}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 whitespace-nowrap shrink-0"
             >
@@ -230,6 +291,14 @@ export const PrepFormView: React.FC<PrepFormViewProps> = ({
             >
               <ImageIcon className="w-3.5 h-3.5" />
               JPG
+            </button>
+            <button
+              type="button"
+              onClick={() => handleExportPrepWord(activeDraftRecord)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-sky-900 bg-sky-50 border border-sky-200 rounded-lg hover:bg-sky-100 whitespace-nowrap shrink-0"
+            >
+              <FileText className="w-3.5 h-3.5 text-sky-700" />
+              Word
             </button>
             <button
               type="button"
@@ -536,13 +605,22 @@ export const PrepFormView: React.FC<PrepFormViewProps> = ({
                     </span>
                   </div>
 
-                  <div className="mt-2.5 flex items-center gap-2">
+                  <div className="mt-2.5 flex flex-wrap items-center gap-2">
                     <button
                       type="button"
                       onClick={() => handleLoadHistory(rec)}
                       className="text-xs font-semibold text-teal-800 hover:underline"
                     >
                       Muat ke Form
+                    </button>
+                    <span className="text-slate-300">|</span>
+                    <button
+                      type="button"
+                      onClick={() => openPrintPreview2Up(rec)}
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-slate-900 hover:underline"
+                    >
+                      <Printer className="w-3 h-3" />
+                      Print 2-Up A4
                     </button>
                     <span className="text-slate-300">|</span>
                     <button
@@ -561,6 +639,13 @@ export const PrepFormView: React.FC<PrepFormViewProps> = ({
                     </button>
                     <button
                       type="button"
+                      onClick={() => handleExportPrepWord(rec)}
+                      className="text-xs font-medium text-sky-700 hover:text-sky-900"
+                    >
+                      Word
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => exportPrepPDF(rec)}
                       className="text-xs font-medium text-slate-600 hover:text-slate-900"
                     >
@@ -573,6 +658,95 @@ export const PrepFormView: React.FC<PrepFormViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Modal Pratinjau & Cetak A4 Landscape (2 Tabel Berdampingan) */}
+      {printModalLeft && resolvedRightPrep && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-6xl max-h-[94vh] flex flex-col shadow-xl overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Pratinjau Cetak A4 Landscape (2 Tabel Berdampingan)
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {isWebView
+                    ? 'Mode APK Android: pilih PDF atau Gambar PNG/JPG A4 (2 Tabel) agar bisa langsung dicetak via aplikasi printer atau dibagikan di HP.'
+                    : 'Format 2 kolom berdampingan di 1 lembar kertas A4 Landscape siap cetak & potong.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPrintModalLeft(null)}
+                className="p-1.5 text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-200/70"
+                aria-label="Tutup pratinjau cetak"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Control strip */}
+            <div className="px-5 py-3 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-3">
+              <label className="flex items-center gap-2 text-xs text-slate-700">
+                <span className="font-semibold">Isi Tabel Kanan:</span>
+                <select
+                  value={rightPairId}
+                  onChange={(e) => setRightPairId(e.target.value)}
+                  className="px-2.5 py-1.5 border border-slate-300 rounded-lg bg-white text-xs font-medium text-slate-900"
+                >
+                  <option value="__same__">Duplikat Form Ini (2x Identik)</option>
+                  {prepRecords.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.namaMenu} ({p.tanggal})
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handlePrint2UpDirect(printModalLeft, resolvedRightPrep)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap shrink-0"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  {isWebView ? 'Cetak / PDF A4 (APK)' : 'Print Langsung (A4)'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => exportPrepPrint2UpPDF(printModalLeft, resolvedRightPrep)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-teal-900 bg-teal-50 border border-teal-200 rounded-lg hover:bg-teal-100 whitespace-nowrap shrink-0"
+                >
+                  <FileText className="w-3.5 h-3.5 text-teal-700" />
+                  PDF A4 (2 Tabel)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => exportPrepPrint2UpImage(printModalLeft, 'png', resolvedRightPrep)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-800 bg-slate-100 rounded-lg hover:bg-slate-200 whitespace-nowrap shrink-0"
+                >
+                  <ImageIcon className="w-3.5 h-3.5" />
+                  PNG A4 (2 Tabel)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => exportPrepPrint2UpImage(printModalLeft, 'jpg', resolvedRightPrep)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-800 bg-slate-100 rounded-lg hover:bg-slate-200 whitespace-nowrap shrink-0"
+                >
+                  JPG A4 (2 Tabel)
+                </button>
+              </div>
+            </div>
+
+            {/* Simulated A4 Landscape Sheet Canvas */}
+            <div className="flex-1 overflow-auto bg-slate-200/80 p-4 sm:p-6">
+              <div className="bg-white shadow-md border border-slate-300 mx-auto p-4 sm:p-6 min-w-[780px] max-w-[1120px] grid grid-cols-2 gap-6 sm:gap-8">
+                <PrepHalfForm prep={printModalLeft} compact />
+                <PrepHalfForm prep={resolvedRightPrep} compact />
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
