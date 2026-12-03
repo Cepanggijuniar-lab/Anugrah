@@ -1,0 +1,6 @@
+{
+  "name": "DapurStok — Manajemen Stok Sayuran & Prep Dapur",
+  "description": "Sistem manajemen stok dan gramasi sayuran, form prep dapur otomatis potong stok, riwayat belanja bulanan, dasbor grafik real-time, serta ekspor WPS/Excel, PNG/JPG, dan PDF.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
